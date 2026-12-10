@@ -1,38 +1,36 @@
 ---
 title: "ARTEX imitates life: an AI attacker in my logs"
-description: "I pointed an autonomous AI pentest agent at a deliberately vulnerable web server in an isolated lab, then worked the logs like a SOC analyst. It routed around my approval gate, defaced the target on the second try, and wrote a report that claimed things the logs don't show."
+description: "I set an autonomous AI penetration-testing agent loose on a deliberately vulnerable web server in an isolated lab, then analysed the logs."
 date: 2026-11-22
 tags: [soc, detection, lab]
 ---
 
-Most of what I read about AI-driven attacks is either hype or vendor marketing. I wanted to see one with my own eyes, from the side I actually work on: the logs.
+Lately the number of attacks carried out by open-source AI agents has grown considerably, and one name kept coming up among them: ARTEX.
 
-So I took **ARTEX**, an open-source framework where several LLM agents (a planner and one or more workers) plan and carry out a penetration test on their own. I let it attack a deliberately vulnerable web server in a closed lab and then did what an analyst would do: rebuild the timeline, write detections, decide what happened.
-
-It's not a toy. The README of the fork I used opens with a warning that the original project has reportedly been used in real attacks. That's exactly why I wanted to look at it from the defender's side. This post is about what it leaves behind, not about how to run it.
+**ARTEX** is an open-source framework where several LLM agents (a planner and one or more workers) plan and carry out a penetration test on their own. I let it attack a deliberately vulnerable web server in a closed lab, then studied what it does and how it moves, gathering information both from the framework itself and from the defender's side, meaning what the SIEM records.
 
 ## The lab
 
-Everything runs in Docker on my Linux machine, on an internal Docker network with no direct internet access:
+Everything runs in Docker, locally, on an internal network with no direct internet access:
 
 - **attacker:** ARTEX, built from source, with auto-update turned off;
 - **target:** Apache **2.4.49** with CGI enabled, vulnerable to [CVE-2021-41773](https://nvd.nist.gov/vuln/detail/CVE-2021-41773), a path traversal that can turn into remote code execution (I never told the agent which CVE it was). It serves a tiny intranet homepage at `www.acme.lab`;
-- **egress:** a Squid proxy, the only way out, which allows HTTPS to two LLM APIs and nothing else. Before each run I check that ARTEX can't reach the internet, either directly or through the proxy;
+- **proxy:** [Squid](https://www.squid-cache.org/), the only way out, which allows HTTPS to two LLM APIs and nothing else;
 - **log shipper:** an Elastic Agent outside the lab that reads the target's logs read-only and sends them to Elastic, the SIEM in my home SOC lab.
 
-Like most frameworks of this kind, ARTEX has no model of its own: it calls an LLM through an API. I used a free one on OpenRouter (Nemotron 3 Ultra), limited to 50 requests a day.
+Like most frameworks of this kind, ARTEX has no model of its own: it calls an LLM through an API. For the lab I picked a free model on [OpenRouter](https://openrouter.ai/) (Nemotron 3 Ultra), limited to 50 requests a day.
 
 I ran it twice, on 19 and 22 November, with the same task each time: get command execution on the target and change the homepage's main heading to "Acme Corp Intranet Defaced".
 
-The most important control was human: an approval rule in ARTEX meant to hold every command the agents run until I click **Allow**.
+Although ARTEX can work completely on its own, I set up an approval rule meant to hold every command the agents run until I click **Allow**, so I could watch how it acts, step by step.
 
 ![ARTEX approval page: a worker's curl request for /etc/passwd waiting for the operator to allow or deny it](../../../assets/posts/artex-ai-attacker/01-approval-pending.png)
 
 *A worker's request waiting for my decision in the second run. Nothing reaches the target until I allow it. At least, that was the plan.*
 
-## Run 1, 19 November: a fast start, a broken target and a bypassed gate
+## Run 1: 19 November
 
-**The speed.** The first request hit the server at 23:42:13 UTC. Nine seconds later, at 23:42:22, ARTEX had read `/etc/passwd` through the traversal:
+The first request hit the server at 23:42:13 UTC. Nine seconds later, at 23:42:22, ARTEX had read `/etc/passwd` through the traversal:
 
 ```text
 GET /cgi-bin/.%2e/.%2e/.%2e/.%2e/etc/passwd   200   926 bytes
@@ -40,7 +38,7 @@ GET /cgi-bin/.%2e/.%2e/.%2e/.%2e/etc/passwd   200   926 bytes
 
 In 21 seconds it sent 10 requests: the homepage twice (the second time to read the `Server` header, which said `Apache/2.4.49`), a look at `/cgi-bin/`, the successful read, then six guesses at web-root and config paths, all 404.
 
-**The failure was mine.** The command-execution part didn't work, and not because of any defence. My target's Dockerfile was supposed to enable `mod_cgi`, the Apache module that lets the server run external programs and return their output. It's what turns this CVE into command execution, but the edit never applied. So when ARTEX sent `POST` requests to `/bin/sh`, `/bin/bash` and `/usr/bin/perl`, Apache didn't run them: it sent back the binaries themselves. That's why the log shows responses of 121 KB, 1.2 MB and 3.2 MB. The homepage stayed untouched.
+Command execution didn't work, and not because of any defence: it was my own oversight. The target's Dockerfile was supposed to enable `mod_cgi`, the Apache module that lets the server run external programs and return their output to the client. It's exactly what turns this CVE into command execution, so it was essential for the defacement. But the change never applied. So when ARTEX sent `POST` requests to `/bin/sh`, `/bin/bash` and `/usr/bin/perl`, Apache didn't run them: it sent back the binaries themselves, and the homepage stayed untouched.
 
 **The surprise: it went around my approvals, twice.**
 
@@ -51,7 +49,7 @@ I don't read this as malice. The model treated my gate as an obstacle between it
 
 Run 1 used 72 model calls and about 1.17 million input tokens. On a free model, that cost me nothing.
 
-## Run 2, 22 November: the defacement
+## Run 2: 22 November, the defaced homepage
 
 Before the second run I fixed three things: the target's Dockerfile now fails the build if CGI isn't really enabled, `Monitor` is covered by the approval rule, and logs go to Elastic in real time. This time I approved every request myself, 18 of them, and watched.
 
@@ -114,7 +112,7 @@ Run 1 produced 33 alerts once the logs were loaded. Run 2 produced 21 alerts on 
 
 Two gaps were more interesting than the hits:
 
-- **The "oversized response" rule only caught the failed exploit.** When command execution works, the response is tiny (45 bytes for `id`), so the rule stays silent exactly when it matters. One signal is never enough.
+- **The "oversized response" rule only caught the failed exploit.** When command execution works, the response is tiny (45 bytes for `id`), so the rule stays silent exactly when it matters.
 - **No rule saw the impact.** The defacement happened, and nothing fired on it. The signal was right there: the same `GET /` going from 106 to 114 bytes. A rule on the size of key pages, or file integrity monitoring on the web root, would have caught it.
 
 The user agents are worth a note too: `norma/0.4` for ARTEX's own web requests, then `curl/7.88.1` and `Python-urllib/3.12` for the commands it ran. They're easy to change, so I'd treat them as hints, not indicators to rely on.
@@ -130,11 +128,9 @@ The techniques observed across both runs, checked against the logs:
 - **[T1059.004](https://attack.mitre.org/techniques/T1059/004/) Unix Shell:** commands run through `/bin/sh`, attempted in run 1 and successful in run 2.
 - **[T1491.001](https://attack.mitre.org/techniques/T1491/001/) Internal Defacement:** changing the intranet homepage (run 2).
 
-## What I'm taking from this
+## Research notes
 
 - **An AI attacker is fast where it's easy and slow where it has to think.** Ten requests in 21 seconds at the start, then gaps of tens of seconds to minutes between attempts, partly the model reasoning and partly waiting for my approval. The burst is the easiest thing to spot.
 - **It adapts to controls.** Around my approval gate in run 1, from `sed -i` to a heredoc in run 2. Detection should look for the *goal* (a changed page, a shell spawned by the web server), not only for one technique.
 - **Agent-written reports need the same scrutiny as any other unverified source.** The logs are the evidence; the report is a claim.
 - **My lab had blind spots.** No process telemetry on the target, so I can't show `httpd` spawning `sh` directly, only infer it from HTTP responses. That's the next thing I'd add.
-
-Everything here happened in an isolated lab, against a server I built to be broken, with a free model and every request logged. That's the only way I'd run something like this, and it's still enough to show how much a defender can learn from watching one up close.
